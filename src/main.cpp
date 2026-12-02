@@ -1,35 +1,30 @@
 /*
   Teensy 4.1 + Audio Shield Rev D
-  RX-24 / DJ Rex-Inspired Vocalizer V4
+  Teensy Voice Modulator v1
 
   INPUT:
-    Wireless receiver -> MIC input
+    Wireless receiver -> LINE IN
 
   OUTPUT:
     Audio Shield headphone jack -> powered speakers
-
-  PROCESSING:
-    MIC
-      -> Upward granular pitch shift
-      -> Broad EQ
-      -> Mostly pitched voice
-      -> Very subtle flange
-      -> Output
-
-  This version deliberately removes:
-    - Bitcrusher
-    - Strong resonant band-pass filtering
-    - Heavy flange
-    - Dominant unprocessed voice
-
-  The goal is a higher, animated droid voice rather than
-  a metro announcement or heavily metallic robot.
 */
 
 #include <Arduino.h>
 #include <Audio.h>
 #include <Wire.h>
 #include <SPI.h>
+#include <HandleSBUS.h>
+
+#define DROID_B3NT 0
+#define DROID_B2EMO 1
+#define PUSH_TO_TALK_CHANNEL 20 // 0-indexed, channels 0-23 ; Channel 20 is Channel 21 on the controller
+#define PUSH_TO_TALK_THRESHOLD 1500 // SBUS value above which the push-to-talk is considered active
+
+// SBUS Push-to-talk
+uint16_t sbusChannels[24];
+SBUSHandler sbusHandler(true);
+bool pushToTalkActive = false;
+bool lastPushToTalkActive = false;
 
 // ============================================================
 // AUDIO OBJECTS
@@ -159,12 +154,16 @@ int16_t flangeDelayLine[FLANGE_DELAY_LENGTH];
 // ADJUSTABLE SETTINGS
 // ============================================================
 
-// Your established working input gain
-const int MIC_GAIN = 25;
+// ------------------------------------------------------------
+// INPUT / OUTPUT
+// ------------------------------------------------------------
 
-// Audio Shield headphone output
+const int AUDIO_INPUT_SOURCE = AUDIO_INPUT_LINEIN; // AUDIO_INPUT_MIC or AUDIO_INPUT_LINEIN
 const float HEADPHONE_VOLUME = 0.65f;
-
+// AUDIO_INPUT_LINEIN with a 3.5mm Breakout board, this works GREAT with a DJI MIC 2 Line Out->Audio Shield LINEIN
+//    Tip to Audio Shield L
+//    Ring to Audio Shield R
+//    Sleeve to Audio Shield GND
 
 // ------------------------------------------------------------
 // PITCH
@@ -177,38 +176,45 @@ const float HEADPHONE_VOLUME = 0.65f;
 //
 // Smaller grain:
 //   More synthetic/artifact-heavy voice
-const int PITCH_GRAIN_MS = 50;
 
 // Pitch playback-speed ratio:
 //
 // 1.000 = original pitch
+// 0.944 = approximately -1 semitone
+// 0.891 = approximately -2 semitones
+// 0.841 = approximately -3 semitones
 // 1.059 = approximately +1 semitone
 // 1.122 = approximately +2 semitones
 // 1.189 = approximately +3 semitones
 // 1.260 = approximately +4 semitones
 //
-// Start at +3 semitones for the higher RX-style voice.
+// B3NT uses approximately +5 semitones.
+
+#if DROID_B3NT == 1
+// higher pitch, more metallic
+const int PITCH_GRAIN_MS = 50;
 const float PITCH_RATIO = 1.322f;
-
-
-// ------------------------------------------------------------
-// EQ
-// ------------------------------------------------------------
-
 // Keep the bandwidth open enough to avoid PA/metro coloration.
 const float HIGH_PASS_HZ = 130.0f;
 const float LOW_PASS_HZ  = 7500.0f;
-
-
-// ------------------------------------------------------------
-// SUBTLE FLANGE
-// ------------------------------------------------------------
-
 // Keep the flange shallow. Pitch shift is now responsible
 // for the primary character change.
 const int FLANGE_OFFSET = FLANGE_DELAY_LENGTH / 8;
 const int FLANGE_DEPTH  = FLANGE_DELAY_LENGTH / 40;
 const double FLANGE_RATE_HZ = 0.12;
+const float PITCHED_LEVEL = 0.92f;
+const float FLANGE_LEVEL  = 0.08f;
+#elif DROID_B2EMO == 1
+const int PITCH_GRAIN_MS = 25; // Shorter grains make the shifted voice more textured and synthetic.
+const float PITCH_RATIO = 0.9464f; // Below 1.0 lowers pitch; 0.944 is about one semitone below natural.
+const float HIGH_PASS_HZ = 200.0f; // Removes low rumble and some vocal body for a PA-like sound.
+const float LOW_PASS_HZ  = 4000.0f; // Rolls off crisp highs, narrowing the voice toward a speaker-like tone.
+const int FLANGE_OFFSET = FLANGE_DELAY_LENGTH / 8; // Base delay shifts the flange's metallic comb-filter tone.
+const int FLANGE_DEPTH  = FLANGE_DELAY_LENGTH / 24; // Greater depth makes the metallic pitch/filter sweep more pronounced.
+const double FLANGE_RATE_HZ = 0.22; // Sweep speed in cycles per second; higher values sound faster.
+const float PITCHED_LEVEL = 0.88f; // Level of the main pitch-shifted voice in the output mix.
+const float FLANGE_LEVEL  = 0.14f; // Level of the flanged copy; raise for more metallic modulation.
+#endif
 
 
 // ------------------------------------------------------------
@@ -219,8 +225,6 @@ const double FLANGE_RATE_HZ = 0.12;
 // Channel 1 is the pitched voice after subtle flange.
 //
 // There is no direct, original-pitch path in this sketch.
-const float PITCHED_LEVEL = 0.92f;
-const float FLANGE_LEVEL  = 0.08f;
 
 // Final digital gain
 const float FINAL_GAIN = 0.90f;
@@ -245,6 +249,9 @@ void setup()
   Serial.begin(115200);
   delay(500);
 
+  // Initialize SBUS and motor controller
+  sbusHandler.begin();
+
   // Granular pitch shifting and flange both need extra blocks.
   AudioMemory(120);
 
@@ -257,8 +264,7 @@ void setup()
   Serial.print("Codec detected: ");
   Serial.println(codecDetected ? "YES" : "NO");
 
-  sgtl5000.inputSelect(AUDIO_INPUT_MIC);
-  sgtl5000.micGain(MIC_GAIN);
+  sgtl5000.inputSelect(AUDIO_INPUT_SOURCE);
 
   sgtl5000.volume(HEADPHONE_VOLUME);
   sgtl5000.unmuteHeadphone();
@@ -316,7 +322,7 @@ void setup()
   outputMixer.gain(2, 0.0f);
   outputMixer.gain(3, 0.0f);
 
-  finalAmplifier.gain(FINAL_GAIN);
+  finalAmplifier.gain(0.0f);
 
   digitalWrite(LED_BUILTIN, LOW);
 
@@ -324,8 +330,10 @@ void setup()
   Serial.println("RX-24 Pitch Vocalizer Running");
   Serial.println("-----------------------------");
 
-  Serial.print("Mic gain: ");
-  Serial.println(MIC_GAIN);
+  Serial.print("Audio input: ");
+  Serial.println(
+    AUDIO_INPUT_SOURCE == AUDIO_INPUT_LINEIN ? "LINE IN" : "MIC"
+  );
 
   Serial.print("Pitch ratio: ");
   Serial.println(PITCH_RATIO, 3);
@@ -355,6 +363,18 @@ void setup()
 
 void loop()
 {
+  // Read SBUS channels
+  bool channelsRead = sbusHandler.readChannels(sbusChannels);
+  pushToTalkActive =
+    channelsRead &&
+    sbusChannels[PUSH_TO_TALK_CHANNEL] > PUSH_TO_TALK_THRESHOLD;
+
+  if (pushToTalkActive != lastPushToTalkActive)
+  {
+    finalAmplifier.gain(pushToTalkActive ? FINAL_GAIN : 0.0f);
+    lastPushToTalkActive = pushToTalkActive;
+  }
+
   if (millis() - lastMeterPrint >= 250)
   {
     lastMeterPrint = millis();
@@ -377,6 +397,14 @@ void loop()
 
     Serial.print("   Output: ");
     Serial.print(outputLevel, 4);
+
+    Serial.print("   SBUS CH");
+    Serial.print(PUSH_TO_TALK_CHANNEL + 1);
+    Serial.print(": ");
+    Serial.print(sbusChannels[PUSH_TO_TALK_CHANNEL]);
+
+    Serial.print("   PTT: ");
+    Serial.print(pushToTalkActive ? "true" : "false");
 
     Serial.print("   CPU: ");
     Serial.print(AudioProcessorUsage(), 1);
