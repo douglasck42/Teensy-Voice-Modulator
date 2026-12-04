@@ -15,8 +15,18 @@
 #include <SPI.h>
 #include <HandleSBUS.h>
 
+// Set ONE of these to 1 to select the droid voice type. The other must be 0.
 #define DROID_B3NT 0
 #define DROID_B2EMO 1
+
+// Enable B2EMO Tool Spinner PWM Output
+#define DROID_B2EMO_TOOL_SPINNER 1
+#if DROID_B2EMO_TOOL_SPINNER == 1
+  #include <ToolSpinner.h>
+#endif
+
+// SBUS Channels and Threholds
+#define SBUS_PIN 34 // Teensy 4.1 Serial8 RX pin for SBUS input - this needs to match SBUS_RX_PIN in HandleSBUS.h
 #define PUSH_TO_TALK_CHANNEL 20 // 0-indexed, channels 0-23 ; Channel 20 is Channel 21 on the controller
 #define PUSH_TO_TALK_THRESHOLD 1500 // SBUS value above which the push-to-talk is considered active
 
@@ -248,10 +258,16 @@ void setup()
 
   Serial.begin(115200);
   delay(500);
+  
+#if DROID_B2EMO_TOOL_SPINNER == 1
+  toolspin_begin();
+#endif
 
   // Initialize SBUS and motor controller
   sbusHandler.begin();
-
+  printf("SBUS-24 handler initialized PIN: %d\n", SBUS_PIN);
+  printf("Push-to-talk channel: %d, threshold: %d\n", PUSH_TO_TALK_CHANNEL + 1, PUSH_TO_TALK_THRESHOLD);
+  
   // Granular pitch shifting and flange both need extra blocks.
   AudioMemory(120);
 
